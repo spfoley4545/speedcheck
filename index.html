@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SpeedCheck">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<title>SpeedCheck</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100vh; min-height: 100dvh;
+    padding: max(20px, env(safe-area-inset-top)) 20px max(16px, env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 3vh; text-align: center; color: #fff; background: #000;
+    font-family: system-ui, -apple-system, Roboto, sans-serif;
+    transition: background-color .3s;
+  }
+  body.over { background: #b00012; }
+  #readout { display: flex; flex-direction: column; align-items: center; gap: 4vh; }
+  #speed { font-size: min(46vw, 38vh); font-weight: 800; line-height: .95; font-variant-numeric: tabular-nums; }
+  .unit { font-size: 1.5rem; }
+  .sign {
+    width: 150px; padding: 12px 8px; color: #000; background: #fff;
+    border-radius: 12px; box-shadow: inset 0 0 0 4px #fff, inset 0 0 0 7px #000;
+  }
+  .sign span { display: block; font-size: 1.15rem; font-weight: 700; line-height: 1.1; }
+  #limit { font-size: 4.5rem; font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
+  #road { font-size: 1.35rem; min-height: 1.6em; }
+  #message { font-size: 1rem; min-height: 1.4em; max-width: 34ch; }
+  #start {
+    padding: 18px 48px; font: inherit; font-size: 1.4rem; font-weight: 700;
+    color: #000; background: #fff; border: 0; border-radius: 14px;
+  }
+  footer { font-size: .8rem; color: #ddd; }
+  footer a { color: inherit; }
+  [hidden] { display: none !important; }
+  @media (orientation: landscape) and (max-height: 520px) {
+    #readout { flex-direction: row; gap: 8vw; }
+    #speed { font-size: min(30vw, 56vh); }
+    body { gap: 1.5vh; }
+  }
+</style>
+</head>
+<body>
+  <main id="readout">
+    <div><div id="speed">--</div><div class="unit">mph</div></div>
+    <div class="sign"><span>SPEED<br>LIMIT</span><div id="limit">--</div></div>
+  </main>
+  <div id="road"></div>
+  <button id="start">Start</button>
+  <div id="message" role="status">Tap Start, then allow location.</div>
+  <footer>Limits can be wrong or missing. Follow posted signs.<br>
+    Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors</footer>
+
+<script>
+"use strict";
+const CONFIG = {
+  overToleranceMph: 5,      // turn red above limit + this
+  searchRadiusM: 1500,      // roads downloaded around the car
+  refetchAfterM: 900,       // download again after moving this far
+  minMsBetweenFetches: 15000,
+  maxMatchM: 35,            // ignore roads farther away than this
+  maxAccuracyM: 50,         // ignore weaker GPS fixes
+  staleAfterMs: 8000,       // blank the display if GPS goes quiet
+  overpassUrl: "https://overpass-api.de/api/interpreter"
+};
+const MPH_PER_MPS = 2.23694;
+const $ = id => document.getElementById(id);
+
+let roads = [], fetchCenter = null, lastAttempt = -Infinity, fetching = false;
+let lastFix = null, lastFixAt = 0, wakeLock = null, running = false;
+
+// ---- Geometry ----
+function toLocal(lat, lon, origin) {
+  const m = 111320;
+  return { x: (lon - origin.lon) * m * Math.cos(origin.lat * Math.PI / 180),
+           y: (lat - origin.lat) * m };
+}
+function distanceM(a, b) {
+  const p = toLocal(a.lat, a.lon, b);
+  return Math.hypot(p.x, p.y);
+}
+
+// ---- Road data ----
+// OSM stores "35 mph", or a bare number meaning km/h.
+function parseLimit(raw) {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(mph)?/i.exec(raw || "");
+  return m ? Math.round(m[2] ? +m[1] : +m[1] * 0.621371) : null;
+}
+
+// Closest road, penalizing roads that don't run the way we're heading.
+function matchRoad(fix, list) {
+  let best = null, bestScore = Infinity;
+  for (const road of list) {
+    const pts = (road.geometry || []).map(p => toLocal(p.lat, p.lon, fix));
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], dx = pts[i].x - a.x, dy = pts[i].y - a.y;
+      const len2 = dx * dx + dy * dy;
+      if (!len2) continue;
+      const t = Math.max(0, Math.min(1, -(a.x * dx + a.y * dy) / len2));
+      const dist = Math.hypot(a.x + t * dx, a.y + t * dy);
+      if (dist > CONFIG.maxMatchM) continue;
+      let penalty = 0;
+      if (fix.heading !== null) {
+        const bearing = Math.atan2(dx, dy) * 180 / Math.PI;
+        const diff = Math.abs(bearing - fix.heading) % 180;
+        penalty = Math.min(diff, 180 - diff) * 0.5;
+      }
+      if (dist + penalty < bestScore) { bestScore = dist + penalty; best = road; }
+    }
+  }
+  return best;
+}
+
+async function fetchRoads(fix) {
+  const moved = fetchCenter ? distanceM(fix, fetchCenter) : Infinity;
+  if (fetching || moved < CONFIG.refetchAfterM ||
+      Date.now() - lastAttempt < CONFIG.minMsBetweenFetches) return;
+  fetching = true;
+  lastAttempt = Date.now();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 15000);
+  // Roads without a limit are included on purpose, so the page shows "--"
+  // rather than borrowing the limit of a different road nearby.
+  const types = "motorway|trunk|primary|secondary|tertiary|unclassified|residential|" +
+    "motorway_link|trunk_link|primary_link|secondary_link|tertiary_link";
+  const query = `[out:json][timeout:10];way(around:${CONFIG.searchRadiusM},` +
+    `${fix.lat.toFixed(5)},${fix.lon.toFixed(5)})[highway~"^(${types})$"];out tags geom;`;
+  try {
+    const res = await fetch(CONFIG.overpassUrl, {
+      method: "POST", body: new URLSearchParams({ data: query }), signal: abort.signal
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    roads = (await res.json()).elements || [];
+    fetchCenter = { lat: fix.lat, lon: fix.lon };
+    $("message").textContent = "";
+    if (lastFix) showRoad(lastFix);
+  } catch (e) {
+    $("message").textContent = "Can't load speed limits. Retrying.";
+  } finally {
+    clearTimeout(timer);
+    fetching = false;
+  }
+}
+
+// ---- Display ----
+function render(mph, limit, roadText) {
+  $("speed").textContent = mph === null ? "--" : Math.round(mph);
+  $("limit").textContent = limit === null ? "--" : limit;
+  $("road").textContent = roadText;
+  document.body.classList.toggle("over",
+    mph !== null && limit !== null && mph > limit + CONFIG.overToleranceMph);
+}
+function showRoad(fix) {
+  if (fix.accuracy > CONFIG.maxAccuracyM) return render(fix.mph, null, "Weak GPS signal");
+  const road = matchRoad(fix, roads);
+  const tags = road ? road.tags || {} : null;
+  render(fix.mph, tags ? parseLimit(tags.maxspeed) : null,
+    tags ? tags.name || tags.ref || "Unnamed road"
+         : fetchCenter ? "No road matched" : "Loading roads");
+}
+
+// ---- GPS ----
+function onPosition(pos) {
+  const c = pos.coords;
+  const fix = { lat: c.latitude, lon: c.longitude, accuracy: c.accuracy, time: pos.timestamp,
+    heading: Number.isFinite(c.heading) && c.heading >= 0 ? c.heading : null, mph: null };
+  if (Number.isFinite(c.speed) && c.speed >= 0) {
+    fix.mph = c.speed * MPH_PER_MPS;
+  } else if (lastFix && fix.accuracy <= 20 && lastFix.accuracy <= 20) {
+    // Some phones omit speed; estimate it from the last two positions.
+    const seconds = (fix.time - lastFix.time) / 1000;
+    if (seconds > 0.5 && seconds < 10) fix.mph = distanceM(fix, lastFix) / seconds * MPH_PER_MPS;
+  }
+  lastFix = fix;
+  lastFixAt = Date.now();
+  showRoad(fix);
+  if (fix.accuracy <= CONFIG.maxAccuracyM) fetchRoads(fix);
+}
+function onGpsError(err) {
+  if (err.code === err.PERMISSION_DENIED) {
+    render(null, null, "");
+    $("message").textContent = "Location is blocked. Allow it for this site in your phone's settings, then reload.";
+  }
+}
+
+// ---- Keep the screen on ----
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) { /* unsupported */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (running && document.visibilityState === "visible") keepAwake();
+});
+
+$("start").addEventListener("click", () => {
+  if (!window.isSecureContext || !navigator.geolocation) {
+    $("message").textContent = "Location only works when this page is opened from an https web address.";
+    return;
+  }
+  running = true;
+  $("start").hidden = true;
+  $("message").textContent = "";
+  $("road").textContent = "Waiting for GPS";
+  keepAwake();
+  navigator.geolocation.watchPosition(onPosition, onGpsError,
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+  setInterval(() => {
+    if (lastFixAt && Date.now() - lastFixAt > CONFIG.staleAfterMs) render(null, null, "Waiting for GPS");
+  }, 1000);
+});
+</script>
+</body>
+</html>
